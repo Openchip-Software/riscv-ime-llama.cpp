@@ -1,14 +1,22 @@
 name: Sync from GitLab
 
 # Mirrors all branches and tags of https://gitlab.com/vrull-public/llama.cpp
-# into this repository. The local `main` branch (which only holds this
-# workflow) is never overwritten or deleted.
+# into this repository over HTTPS. The local `main` branch (which only holds
+# this workflow) is never overwritten or deleted.
 #
-# Authentication: an SSH deploy key with write access.
-#   - public key  -> Settings > Deploy keys (tick "Allow write access")
-#   - private key -> Settings > Secrets and variables > Actions > MIRROR_DEPLOY_KEY
-# A deploy key is used instead of GITHUB_TOKEN because GITHUB_TOKEN may not
-# push commits that touch .github/workflows/ (upstream llama.cpp has many).
+# Authentication (configure ONE of these):
+#   A) GitHub App (preferred, not tied to a person):
+#        variable MIRROR_APP_ID           = the App's ID
+#        secret   MIRROR_APP_PRIVATE_KEY  = the App's private key (.pem)
+#      App permissions: Contents: Read & write, Workflows: Read & write,
+#      installed on this repository.
+#   B) Fine-grained personal access token:
+#        secret   MIRROR_TOKEN
+#      Repository access: this repo only; permissions: Contents: Read & write,
+#      Workflows: Read & write.
+#
+# The built-in GITHUB_TOKEN cannot be used: it may not push commits that
+# touch .github/workflows/, and upstream llama.cpp changes those regularly.
 
 on:
   schedule:
@@ -24,38 +32,35 @@ permissions:
 
 env:
   SOURCE_URL: https://gitlab.com/vrull-public/llama.cpp.git
-  TARGET_URL: git@github.com:${{ github.repository }}.git
 
 jobs:
   sync:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Configure SSH deploy key
-        env:
-          DEPLOY_KEY: ${{ secrets.MIRROR_DEPLOY_KEY }}
-        run: |
-          if [ -z "$DEPLOY_KEY" ]; then
-            echo "::error::Secret MIRROR_DEPLOY_KEY is not set"
-            exit 1
-          fi
-          mkdir -p ~/.ssh
-          chmod 700 ~/.ssh
-          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/mirror_key
-          chmod 600 ~/.ssh/mirror_key
-          # GitHub's published ed25519 host key
-          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' >> ~/.ssh/known_hosts
+      - name: Create GitHub App token
+        id: app
+        if: ${{ vars.MIRROR_APP_ID != '' }}
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ vars.MIRROR_APP_ID }}
+          private-key: ${{ secrets.MIRROR_APP_PRIVATE_KEY }}
 
       - name: Clone GitLab
         run: git clone --bare "$SOURCE_URL" llama.git
 
       - name: Push to GitHub
         env:
-          GIT_SSH_COMMAND: ssh -i ~/.ssh/mirror_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes
+          TOKEN: ${{ steps.app.outputs.token || secrets.MIRROR_TOKEN }}
+          REPO: ${{ github.repository }}
         run: |
+          if [ -z "$TOKEN" ]; then
+            echo "::error::No credentials: set MIRROR_APP_ID + MIRROR_APP_PRIVATE_KEY, or MIRROR_TOKEN"
+            exit 1
+          fi
           cd llama.git
           # Never touch our own default branch, even if upstream grows one.
           git update-ref -d refs/heads/main 2>/dev/null || true
-          git push --force "$TARGET_URL" \
+          git push --force "https://x-access-token:${TOKEN}@github.com/${REPO}.git" \
             '+refs/heads/*:refs/heads/*' \
             '+refs/tags/*:refs/tags/*'
